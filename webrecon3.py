@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """
-WebRecon v3 - recon orchestrator + finding validation engine.
+WebRecon v3 - single-file recon orchestrator + finding validation engine.
 
-Stage 1: runs WebRecon v2 (webrecon.py, same folder) for discovery/tool output.
-Stage 2: normalizes tool findings, runs independent non-destructive validation
-         checks, dedupes, and classifies each finding:
-             confirmed | needs_review | rejected
-Stage 3: writes findings.json, FINDINGS.md and findings.html.
+Includes everything from WebRecon v2 (all tool wrappers, passive/active modes,
+scope filtering, per-module output, summary.json, REPORT.md) plus:
+  * SecretFinder wrapper (JS secret-pattern discovery)
+  * a validation engine that normalizes/dedupes findings, re-checks them with
+    non-destructive requests, and classifies each as
+        confirmed | needs_review | rejected
+  * findings.json, FINDINGS.md and findings.html reports
 
 Use only against systems you own or are explicitly authorized to test.
-Validation checks are non-destructive: GET/OPTIONS-style requests, harmless
-markers, no data extraction, no exploitation. SQLi/SSRF/auth testing is
-deliberately NOT automated here (see README_v3.md).
+Validation is non-destructive: no exploitation, no data extraction.
+SQLi/SSRF/auth testing is deliberately not automated.
 """
-import argparse, concurrent.futures as cf, datetime, html, json, re, secrets, ssl
+import argparse, concurrent.futures as cf, datetime, html, json, os, re, secrets, shutil, ssl
 import subprocess, sys, time, urllib.error, urllib.request
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -26,6 +27,202 @@ CTX = ssl.create_default_context()
 CTX.check_hostname = False          # we are inspecting responses, not trusting them
 CTX.verify_mode = ssl.CERT_NONE
 DELAY = 0.2
+
+
+# ================================================================ v2 core
+TOOLS = {
+ "subfinder": ["subfinder", "-d", "{target}", "-silent"],
+ "amass": ["amass", "enum", "-passive", "-d", "{target}"],
+ "assetfinder": ["assetfinder", "--subs-only", "{target}"],
+ "findomain": ["findomain", "-t", "{target}", "-q"],
+ "dnsx": ["dnsx", "-l", "{input}", "-silent", "-a", "-aaaa", "-cname"],
+ "httpx": ["httpx", "-l", "{input}", "-silent", "-status-code", "-title", "-tech-detect", "-follow-redirects"],
+ "whatweb": ["whatweb", "--color=never", "-a", "3", "{target_url}"],
+ "webanalyze": ["webanalyze", "-host", "{target_url}", "-crawl", "2"],
+ "gau": ["gau", "{target}"],
+ "waybackurls": ["waybackurls", "{target}"],
+ "katana": ["katana", "-list", "{input}", "-silent", "-jc", "-d", "2"],
+ "gospider": ["gospider", "-S", "{input}", "-q", "-d", "2"],
+ "hakrawler": ["hakrawler", "-plain", "-depth", "2"],
+ "jsfinder": ["python3", "JSFinder.py", "-u", "{target_url}", "-d"],
+ "linkfinder": ["python3", "linkfinder.py", "-i", "{target_url}", "-o", "cli"],
+ "secretfinder": ["python3", "SecretFinder.py", "-i", "{target_url}", "-o", "cli"],
+ "arjun": ["arjun", "-u", "{target_url}", "-oJ", "{output}"],
+ "paramspider": ["paramspider", "-d", "{target}"],
+ "ffuf": ["ffuf", "-w", "{wordlist}", "-u", "{target_url}/FUZZ", "-mc", "200,204,301,302,307,401,403"],
+ "gobuster": ["gobuster", "dir", "-u", "{target_url}", "-w", "{wordlist}", "-q"],
+ "feroxbuster": ["feroxbuster", "-u", "{target_url}", "-w", "{wordlist}", "--quiet"],
+ "naabu": ["naabu", "-list", "{input}", "-silent"],
+ "nmap": ["nmap", "-sV", "--top-ports", "1000", "-iL", "{input}", "-oN", "{output}"],
+ "nuclei": ["nuclei", "-l", "{input}", "-severity", "info,low,medium,high,critical", "-silent"],
+ "nikto": ["nikto", "-host", "{target_url}", "-output", "{output}"],
+ "wafw00f": ["wafw00f", "{target_url}"],
+ "testssl": ["testssl.sh", "--quiet", "{target_url}"],
+ "sslscan": ["sslscan", "{target_host}"],
+ "eyewitness": ["eyewitness", "--web", "-f", "{input}", "--no-prompt", "-d", "{output_dir}"],
+}
+PASSIVE = {"subfinder", "amass", "assetfinder", "findomain", "gau", "waybackurls"}
+ACTIVE = set(TOOLS) - PASSIVE
+PER_URL = {"whatweb", "webanalyze", "wafw00f", "testssl", "sslscan", "nikto", "arjun", "paramspider",
+           "ffuf", "gobuster", "feroxbuster", "jsfinder", "linkfinder", "secretfinder"}
+
+
+def run_cmd(cmd, outfile=None, timeout=900, cwd=None, stdin=None):
+    if outfile:
+        Path(outfile).parent.mkdir(parents=True, exist_ok=True)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd, input=stdin)
+        data = (p.stdout or "") + (("\n[stderr]\n" + p.stderr) if p.stderr else "")
+        if outfile:
+            Path(outfile).write_text(data, encoding="utf-8", errors="replace")
+        return {"command": cmd, "returncode": p.returncode, "output": data}
+    except FileNotFoundError:
+        return {"command": cmd, "returncode": 127, "output": f"Tool not installed: {cmd[0]}"}
+    except subprocess.TimeoutExpired:
+        return {"command": cmd, "returncode": 124, "output": f"Timed out after {timeout}s"}
+
+
+def clean_domain(value):
+    value = value.strip()
+    if "://" in value:
+        value = urlparse(value).hostname or value
+    value = value.split("/")[0].split(":")[0].lower().strip(".")
+    if not value or "." not in value or any(c.isspace() for c in value):
+        raise ValueError("Provide a valid domain, e.g. example.com")
+    return value
+
+
+def write_lines(path, lines):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    vals = sorted(set(x.strip() for x in lines if x.strip()))
+    Path(path).write_text("\n".join(vals) + ("\n" if vals else ""), encoding="utf-8")
+    return vals
+
+
+def recon(args, target, out, selected, baseurl, parsed, wordlist):
+    """All of WebRecon v2's recon stages."""
+    stamp = datetime.datetime.now().astimezone().isoformat()
+    manifest = {"target": target, "base_url": baseurl, "started": stamp, "selected_modules": sorted(selected),
+                "authorized_active_confirmation": bool(args.confirm_active), "results": {}}
+    subfile, urlsfile = str(out / "subdomains.txt"), str(out / "live_urls.txt")
+    historic, hostfile = str(out / "historical_urls.txt"), str(out / "hosts.txt")
+
+    def build(module, repl):
+        cmd = [repl.get(p[1:-1], p) if p.startswith("{") and p.endswith("}") else p for p in TOOLS[module]]
+        if module == "nuclei" and "-silent" in cmd:
+            i = cmd.index("-silent")
+            cmd[i:i] = ["-rate-limit", str(max(1, args.rate))]
+        return cmd
+
+    def task(module, input_file=None):
+        repl = {"target": target, "target_url": baseurl, "target_host": parsed.hostname or target,
+                "input": input_file or subfile, "wordlist": wordlist or "",
+                "output": str(out / f"{module}.txt"), "output_dir": str(out / module)}
+        outfile = out / f"{module}.txt"
+        print(f"[run] {module}")
+        res = run_cmd(build(module, repl), outfile=str(outfile), timeout=args.timeout)
+        manifest["results"][module] = {"returncode": res["returncode"], "file": str(outfile.relative_to(out)),
+                                       "message": res["output"][:500] if res["returncode"] in (127, 124) else ""}
+        if res["returncode"] == 127 and args.skip_missing:
+            outfile.unlink(missing_ok=True)
+        return module, res
+
+    discovery = [m for m in ("subfinder", "amass", "assetfinder", "findomain", "gau", "waybackurls") if m in selected]
+    with cf.ThreadPoolExecutor(max_workers=args.threads) as ex:
+        for f in cf.as_completed([ex.submit(task, m, subfile) for m in discovery]):
+            f.result()
+
+    subs = [target]
+    for m in ("subfinder", "amass", "assetfinder", "findomain"):
+        subs += [x for x in read_lines(out / f"{m}.txt") if in_scope(x, target)]
+    subs = write_lines(subfile, subs)
+    if "dnsx" in selected and subs:
+        task("dnsx", subfile)
+        hosts = []
+        for line in read_lines(out / "dnsx.txt"):
+            first = line.split()[0].strip()
+            if in_scope(first, target):
+                hosts.append(first)
+        subs = write_lines(hostfile, hosts or subs)
+    else:
+        write_lines(hostfile, subs)
+
+    if "httpx" in selected:
+        task("httpx", hostfile)
+        live = []
+        for line in read_lines(out / "httpx.txt"):
+            if line.startswith(("http://", "https://")):
+                u = line.split()[0]          # httpx appends status/title/tech after the URL
+                if in_scope(urlparse(u).hostname, target):
+                    live.append(u)
+        write_lines(urlsfile, live)
+    else:
+        write_lines(urlsfile, [baseurl])
+    live_urls = read_lines(urlsfile) or [baseurl]
+
+    hist = []
+    for m in ("gau", "waybackurls"):
+        hist += read_lines(out / f"{m}.txt")
+    hist = [u for u in hist if urlparse(u).hostname and in_scope(urlparse(u).hostname, target)]
+    write_lines(historic, hist)
+
+    downstream = [m for m in selected if m not in discovery and m not in {"dnsx", "httpx"}]
+
+    def run_one(module):
+        inputs = {"katana": urlsfile, "gospider": urlsfile, "naabu": hostfile, "nuclei": urlsfile,
+                  "eyewitness": urlsfile, "nmap": hostfile}
+        if module in inputs:
+            return task(module, inputs[module])
+        if module == "hakrawler":      # hakrawler reads URLs from stdin
+            print(f"[run] {module}")
+            r = run_cmd(TOOLS[module], timeout=args.timeout, stdin="\n".join(live_urls) + "\n")
+            (out / f"{module}.txt").write_text(r["output"], encoding="utf-8", errors="replace")
+            manifest["results"][module] = {"returncode": r["returncode"], "file": f"{module}.txt",
+                                           "message": r["output"][:500] if r["returncode"] in (127, 124) else ""}
+            return module, r
+        if module in PER_URL:
+            print(f"[run] {module} (x{len(live_urls)} urls)")
+            merged, rcs = [], []
+            for u in live_urls:
+                repl = {"target": target, "target_url": u, "target_host": urlparse(u).hostname or target,
+                        "input": urlsfile, "wordlist": wordlist or "",
+                        "output": str(out / f"{module}.json"), "output_dir": str(out / module)}
+                r = run_cmd(build(module, repl), timeout=args.timeout)
+                rcs.append(r["returncode"])
+                merged.append(f"### {u}\n{r['output']}")
+                if r["returncode"] == 127:
+                    break
+            f = out / f"{module}.txt"
+            f.write_text("\n\n".join(merged), encoding="utf-8", errors="replace")
+            manifest["results"][module] = {"returncode": 127 if 127 in rcs else max(rcs or [0]),
+                                           "file": str(f.relative_to(out))}
+            if 127 in rcs and args.skip_missing:
+                f.unlink(missing_ok=True)
+            return module, {}
+        return task(module, urlsfile)
+
+    with cf.ThreadPoolExecutor(max_workers=args.threads) as ex:
+        for f in cf.as_completed([ex.submit(run_one, m) for m in downstream]):
+            try:
+                f.result()
+            except Exception as e:
+                print(f"[error] {e}")
+
+    manifest["finished"] = datetime.datetime.now().astimezone().isoformat()
+    manifest["counts"] = {"subdomains": len(subs), "live_urls": len(live_urls), "historical_urls": len(hist)}
+    (out / "summary.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    rep = ["# WebRecon v3 Recon Report", "", f"- Target: `{target}`", f"- Base URL: `{baseurl}`",
+           f"- Started: {manifest['started']}", f"- Finished: {manifest['finished']}",
+           f"- Subdomains: {len(subs)}", f"- Live URLs: {len(live_urls)}", f"- Historical URLs: {len(hist)}", "",
+           "## Discovered assets", "### Subdomains", ""]
+    rep += [f"- `{x}`" for x in subs] + ["", "### Live URLs", ""] + [f"- {x}" for x in live_urls]
+    rep += ["", "### Historical URLs", ""] + [f"- {x}" for x in hist] + ["", "## Module status", ""]
+    rep += [f"- **{m}** - `{v.get('returncode', '?')}` - `{v.get('file', '')}`" for m, v in sorted(manifest["results"].items())]
+    rep += ["", "## Notes", "- Raw tool outputs are merged; see FINDINGS.md for validated results.",
+            "- Active checks should only be run within written authorization and agreed scope."]
+    (out / "REPORT.md").write_text("\n".join(rep), encoding="utf-8")
+    return manifest
+
 
 
 # ----------------------------------------------------------------- findings
@@ -327,6 +524,49 @@ def parse_tls(out, base, store):
                               remediation="Disable protocols older than TLS 1.2.", tools=["sslscan"]))
 
 
+def parse_secretfinder(out, base, store):
+    for line in tool_lines(out, "secretfinder"):
+        m = re.match(r"^([A-Za-z0-9_ .-]{3,40})\s*(?:->|\t|:)\s*['\"]?(\S{8,})", line)
+        if m and not line.startswith("###"):
+            kind, val = m.group(1).strip(), m.group(2)
+            store.add(Finding(f"Possible secret pattern in JavaScript: {kind}", base, "low", "low", "needs_review",
+                              evidence=f"SecretFinder matched '{kind}' (value redacted: {val[:4]}***, {len(val)} chars)",
+                              fp_notes="Regex-based; often matches public keys, IDs or placeholders. Verify manually.",
+                              remediation="If real, rotate the secret and move it server-side.", tools=["secretfinder"]))
+
+
+def parse_testssl(out, base, store):
+    for line in tool_lines(out, "testssl"):
+        m = re.match(r"^(SSLv2|SSLv3|TLS 1|TLS 1\.1)\s+offered", line)
+        if m:
+            store.add(Finding(f"Legacy protocol enabled: {m.group(1)}", base, "medium", "medium", "needs_review",
+                              evidence=f"testssl.sh: {line[:120]}",
+                              fp_notes="Tool-reported; cross-check with sslscan. Impact depends on client population.",
+                              remediation="Disable protocols older than TLS 1.2.", tools=["testssl"]))
+
+
+def parse_wafw00f(out, base, store):
+    for line in tool_lines(out, "wafw00f"):
+        m = re.search(r"is behind (.+?) WAF", line)
+        if m:
+            store.add(Finding(f"WAF detected: {m.group(1)[:60]}", base, "info", "medium", "needs_review",
+                              evidence=line[:200], fp_notes="Informational; affects how other results should be read.",
+                              tools=["wafw00f"]))
+            return
+
+
+def parse_ports(out, target, store):
+    seen = set()
+    for line in tool_lines(out, "naabu"):
+        m = re.match(r"^([\w.-]+):(\d{1,5})$", line)
+        if m and in_scope(m.group(1), target) and m.group(2) not in ("80", "443") and line not in seen:
+            seen.add(line)
+            store.add(Finding(f"Open port {m.group(2)}", f"{m.group(1)}:{m.group(2)}", "info", "medium", "needs_review",
+                              evidence=f"naabu reported {line} open",
+                              fp_notes="Port reachability only; service/exposure must be judged against scope.",
+                              tools=["naabu"]))
+
+
 # ------------------------------------------------------------------ reports
 REM_DEFAULT = "See vendor/tool guidance for this finding."
 
@@ -409,47 +649,84 @@ def validate(out, target, rate, workers, max_reflect):
     parse_nuclei(out, target, store, rate)
     parse_nikto(out, bases[0], store)
     parse_tls(out, bases[0], store)
+    parse_testssl(out, bases[0], store)
+    parse_wafw00f(out, bases[0], store)
+    parse_secretfinder(out, bases[0], store)
+    parse_ports(out, target, store)
     return store.all(), bases
 
 
 def main():
     global DELAY
-    ap = argparse.ArgumentParser(description="WebRecon v3: recon + finding validation (authorized testing only)")
-    ap.add_argument("target")
-    ap.add_argument("-o", "--output", default="webrecon-output")
+    ap = argparse.ArgumentParser(description="WebRecon v3: modular authorized web recon + finding validation")
+    ap.add_argument("target", nargs="?", help="Root domain, e.g. example.com")
+    ap.add_argument("-o", "--output", default="webrecon-output", help="Output directory")
+    ap.add_argument("--modules", default="all", help="Comma-separated modules or all")
+    ap.add_argument("--passive-only", action="store_true", help="Run passive discovery only (no validation)")
+    ap.add_argument("--wordlist", help="Wordlist path for FFUF/Gobuster/Feroxbuster")
+    ap.add_argument("--threads", type=int, default=4, help="Parallel tool workers")
+    ap.add_argument("--rate", type=int, default=50, help="Nuclei rate limit (requests/sec)")
+    ap.add_argument("--timeout", type=int, default=900, help="Per-command timeout seconds")
+    ap.add_argument("--confirm-active", action="store_true", help="Confirm authorization for active checks")
+    ap.add_argument("--http-url", help="Explicit base URL (default https://root-domain)")
+    ap.add_argument("--skip-missing", action="store_true", help="Skip unavailable tools rather than report")
+    ap.add_argument("--list-tools", action="store_true", help="List supported tool names and exit")
     ap.add_argument("--validate-only", action="store_true", help="Skip recon; validate an existing output dir")
-    ap.add_argument("--passive-only", action="store_true", help="Recon passive only; validation is skipped")
-    ap.add_argument("--confirm-active", action="store_true", help="Confirm written authorization for active checks")
-    ap.add_argument("--rate", type=int, default=50, help="Nuclei rate limit (passed to v2; scaled down for re-runs)")
+    ap.add_argument("--no-validate", action="store_true", help="Run recon only, skip the validation engine")
     ap.add_argument("--delay", type=float, default=0.2, help="Seconds between validation requests")
     ap.add_argument("--workers", type=int, default=4, help="Validation worker threads")
     ap.add_argument("--max-reflect", type=int, default=30, help="Max parameterised URLs for reflection checks")
-    args, passthrough = ap.parse_known_args()
+    args = ap.parse_args()
+
+    if args.list_tools:
+        print("\n".join(sorted(TOOLS))); return
+    if not args.target:
+        ap.error("target is required")
     DELAY = max(0.0, args.delay)
+    args.threads = max(1, args.threads)
+    try:
+        target = clean_domain(args.target)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr); sys.exit(2)
     out = Path(args.output).resolve()
-    target = args.target.lower().strip().replace("https://", "").replace("http://", "").split("/")[0]
+    out.mkdir(parents=True, exist_ok=True)
 
     if not args.validate_only:
-        v2 = Path(__file__).with_name("webrecon.py")
-        cmd = [sys.executable, str(v2), args.target, "-o", str(out), "--rate", str(args.rate)] + passthrough
-        if args.passive_only: cmd.append("--passive-only")
-        if args.confirm_active: cmd.append("--confirm-active")
-        print("[recon] " + " ".join(cmd))
-        rc = subprocess.call(cmd)
-        if rc != 0:
-            sys.exit(rc)
-    if args.passive_only:
-        print("Passive-only: validation skipped (it sends requests to the target)."); return
+        baseurl = args.http_url or "https://" + target
+        parsed = urlparse(baseurl)
+        if parsed.hostname and not in_scope(parsed.hostname, target):
+            print("ERROR: --http-url hostname must be target or a subdomain of target.", file=sys.stderr); sys.exit(2)
+        selected = set(TOOLS) if args.modules.strip().lower() == "all" else \
+            set(x.strip().lower() for x in args.modules.split(",") if x.strip())
+        if args.passive_only:
+            selected &= PASSIVE
+        unknown = selected - set(TOOLS)
+        if unknown:
+            print("Unknown modules: " + ", ".join(sorted(unknown)), file=sys.stderr); sys.exit(2)
+        active_selected = selected & ACTIVE
+        if active_selected and not args.confirm_active:
+            print("Active modules selected. Add --confirm-active only if you have authorization.", file=sys.stderr)
+            print("Modules: " + ", ".join(sorted(active_selected)), file=sys.stderr); sys.exit(2)
+        wordlist = args.wordlist
+        if not wordlist or not Path(wordlist).is_file():
+            for m in ("ffuf", "gobuster", "feroxbuster"):
+                if m in selected:
+                    selected.remove(m)
+                    print(f"[skip] {m}: provide --wordlist with an existing file")
+        recon(args, target, out, selected, baseurl, parsed, wordlist)
+        print(f"\nRecon done. Report: {out / 'REPORT.md'}")
+
+    if args.passive_only or args.no_validate:
+        print("Validation skipped."); return
     if not args.confirm_active:
         print("Validation sends requests to the target. Re-run with --confirm-active only if authorized.", file=sys.stderr)
         sys.exit(2)
-    out.mkdir(parents=True, exist_ok=True)
     findings, bases = validate(out, target, args.rate, max(1, args.workers), args.max_reflect)
     meta = {"target": target, "generated": datetime.datetime.now().astimezone().isoformat(), "origins": bases}
     write_reports(out, target, findings, meta)
-    c = lambda s: sum(f.status == s for f in findings)
-    print(f"\nDone. confirmed={c('confirmed')} needs_review={c('needs_review')} rejected={c('rejected')}")
-    print(f"Reports: {out/'FINDINGS.md'}, {out/'findings.html'}, {out/'findings.json'}")
+    c = lambda st: sum(f.status == st for f in findings)
+    print(f"\nValidation done. confirmed={c('confirmed')} needs_review={c('needs_review')} rejected={c('rejected')}")
+    print(f"Reports: {out / 'FINDINGS.md'}, {out / 'findings.html'}, {out / 'findings.json'}")
 
 
 if __name__ == "__main__":
