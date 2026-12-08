@@ -141,6 +141,220 @@ def clean_domain(value):
     return value
 
 
+TOOLS_DIR = Path.home() / ".webrecon" / "tools"      # where git-cloned tools are installed
+SCRIPT_REPOS = {"jsfinder": "JSFinder", "linkfinder": "LinkFinder", "secretfinder": "SecretFinder"}
+
+
+def augment_path():
+    """Add the usual install locations (go, pip --user, cargo) to PATH for this process."""
+    extra = [Path.home() / "go" / "bin", Path.home() / ".local" / "bin", Path.home() / ".cargo" / "bin",
+             Path("/usr/local/go/bin"), Path("/usr/local/bin")]
+    if shutil.which("go"):
+        try:
+            gp = subprocess.run(["go", "env", "GOPATH"], capture_output=True, text=True, timeout=20).stdout.strip()
+            if gp:
+                extra.insert(0, Path(gp) / "bin")
+        except Exception:
+            pass
+    cur = os.environ.get("PATH", "").split(os.pathsep)
+    for d in extra:
+        if d.is_dir() and str(d) not in cur:
+            cur.append(str(d))
+    os.environ["PATH"] = os.pathsep.join(cur)
+
+
+BIN_ALIASES = {"testssl": ["testssl.sh", "testssl"], "eyewitness": ["eyewitness", "EyeWitness"]}
+SCRIPT_NAMES = {"jsfinder": ["JSFinder.py", "jsfinder.py"],
+                "linkfinder": ["linkfinder.py", "LinkFinder.py"],
+                "secretfinder": ["SecretFinder.py", "secretfinder.py"]}
+
+
+def find_tool(module):
+    """Locate a tool on this host. Python-script tools are searched in the current dir,
+    next to this file, and on PATH. Returns a path/command string or None."""
+    if module in SCRIPT_NAMES:
+        for n in SCRIPT_NAMES[module]:
+            for d in (Path.cwd(), Path(__file__).resolve().parent, TOOLS_DIR / SCRIPT_REPOS[module]):
+                if (d / n).is_file():
+                    return str(d / n)
+            w = shutil.which(n)
+            if w:
+                return w
+        return None
+    for n in BIN_ALIASES.get(module, [TOOLS[module][0]]):
+        w = shutil.which(n)
+        if w:
+            return w
+    if module == "testssl" and (TOOLS_DIR / "testssl.sh" / "testssl.sh").is_file():
+        return str(TOOLS_DIR / "testssl.sh" / "testssl.sh")
+    return None
+
+
+def check_tools(modules, verbose=True):
+    """Preflight: which of `modules` are installed on this host. Also points each
+    command at the resolved path/name. Returns (found: dict, missing: list)."""
+    found, missing = {}, []
+    for m in sorted(modules):
+        path = find_tool(m)
+        if path:
+            found[m] = path
+            if m in SCRIPT_NAMES:
+                TOOLS[m][1] = path
+            else:
+                TOOLS[m][0] = path
+        else:
+            missing.append(m)
+    if verbose:
+        print(f"Tool check on this host: {len(found)}/{len(modules)} installed")
+        for m in sorted(modules):
+            print(f"  [ok]      {m:<13} {found[m]}" if m in found else f"  [MISSING] {m:<13} not found")
+    return found, missing
+
+
+# ----------------------------------------------------------------- installer
+INSTALL = {   # ordered by preference; first method usable on this host that works wins
+ "subfinder": [("go", "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest"), ("apt", "subfinder")],
+ "amass": [("apt", "amass"), ("go", "github.com/owasp-amass/amass/v4/...@master")],
+ "assetfinder": [("go", "github.com/tomnomnom/assetfinder@latest"), ("apt", "assetfinder")],
+ "findomain": [("apt", "findomain"), ("cargo", "findomain")],
+ "dnsx": [("go", "github.com/projectdiscovery/dnsx/cmd/dnsx@latest"), ("apt", "dnsx")],
+ "httpx": [("go", "github.com/projectdiscovery/httpx/cmd/httpx@latest")],
+ "whatweb": [("apt", "whatweb")],
+ "webanalyze": [("go", "github.com/rverton/webanalyze/cmd/webanalyze@latest")],
+ "gau": [("go", "github.com/lc/gau/v2/cmd/gau@latest")],
+ "waybackurls": [("go", "github.com/tomnomnom/waybackurls@latest"), ("apt", "waybackurls")],
+ "katana": [("go", "github.com/projectdiscovery/katana/cmd/katana@latest"), ("apt", "katana")],
+ "gospider": [("go", "github.com/jaeles-project/gospider@latest"), ("apt", "gospider")],
+ "hakrawler": [("go", "github.com/hakluke/hakrawler@latest"), ("apt", "hakrawler")],
+ "jsfinder": [("git", "https://github.com/Threezh1/JSFinder.git")],
+ "linkfinder": [("git", "https://github.com/GerbenJavado/LinkFinder.git")],
+ "secretfinder": [("git", "https://github.com/m4ll0k/SecretFinder.git")],
+ "arjun": [("pip", "arjun"), ("apt", "arjun")],
+ "paramspider": [("pip", "git+https://github.com/devanshbatham/ParamSpider.git")],
+ "ffuf": [("apt", "ffuf"), ("go", "github.com/ffuf/ffuf/v2@latest")],
+ "gobuster": [("apt", "gobuster"), ("go", "github.com/OJ/gobuster/v3@latest")],
+ "feroxbuster": [("apt", "feroxbuster"), ("cargo", "feroxbuster")],
+ "naabu": [("go", "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest"), ("apt", "naabu")],
+ "nmap": [("apt", "nmap")],
+ "nuclei": [("go", "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"), ("apt", "nuclei")],
+ "nikto": [("apt", "nikto")],
+ "wafw00f": [("pip", "wafw00f"), ("apt", "wafw00f")],
+ "testssl": [("apt", "testssl.sh"), ("git", "https://github.com/drwetter/testssl.sh.git")],
+ "sslscan": [("apt", "sslscan")],
+ "eyewitness": [("apt", "eyewitness")],
+}
+
+
+def _run(cmd, timeout=900):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode == 0, (p.stderr or p.stdout or "")[-400:]
+    except FileNotFoundError:
+        return False, f"{cmd[0]} not found"
+    except subprocess.TimeoutExpired:
+        return False, "timed out"
+
+
+def _priv():
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return []
+    return ["sudo"] if shutil.which("sudo") else None
+
+
+def _pip_attempts(args):
+    if shutil.which("pipx") and args[0] != "-r":
+        return [[["pipx", "install", args[0]]]]
+    base = [sys.executable, "-m", "pip", "install", "--user"]
+    return [[base + ["--break-system-packages"] + args], [base + args]]   # 2nd attempt for older pips
+
+
+def _attempts(kind, spec, module):
+    """Candidate command sequences for one install method, or None if unusable on this host."""
+    if kind == "apt":
+        pre = _priv()
+        if pre is None or not shutil.which("apt-get"):
+            return None
+        inst = pre + ["apt-get", "install", "-y", spec]
+        return [[inst], [pre + ["apt-get", "update"], inst]]        # 2nd attempt refreshes a stale package index
+    if kind == "go":
+        return [[["go", "install", "-v", spec]]] if shutil.which("go") else None
+    if kind == "cargo":
+        return [[["cargo", "install", spec]]] if shutil.which("cargo") else None
+    if kind == "pip":
+        return _pip_attempts([spec])
+    if kind == "git":
+        if not shutil.which("git"):
+            return None
+        dest = TOOLS_DIR / (SCRIPT_REPOS.get(module) or "testssl.sh")
+        seq = [] if dest.exists() else [["git", "clone", "--depth", "1", spec, str(dest)]]
+        return [seq]
+    return None
+
+
+def describe_install(module):
+    for kind, spec in INSTALL.get(module, []):
+        att = _attempts(kind, spec, module)
+        if att is not None:
+            return kind, " ".join(att[0][0]) if att[0] else f"(already cloned: {spec})"
+    return None, "no usable installer on this host (need apt-get, go, pip, cargo or git)"
+
+
+def install_tool(module):
+    last = "no usable installer on this host (need apt-get, go, pip, cargo or git)"
+    TOOLS_DIR.mkdir(parents=True, exist_ok=True)
+    for kind, spec in INSTALL.get(module, []):
+        attempts = _attempts(kind, spec, module)
+        if attempts is None:
+            continue
+        ok, note = False, ""
+        for seq in attempts:
+            ok, note = True, ""
+            for c in seq:
+                ok, note = _run(c)
+                if not ok:
+                    break
+            if ok:
+                break
+        if ok and kind == "git" and module in SCRIPT_REPOS:           # script tools need their requirements
+            req = TOOLS_DIR / SCRIPT_REPOS[module] / "requirements.txt"
+            if req.is_file():
+                for att in _pip_attempts(["-r", str(req)]):
+                    if all(_run(c)[0] for c in att):
+                        break
+        augment_path()
+        if ok and find_tool(module):
+            return True, f"installed via {kind}"
+        tail = note.strip().splitlines()[-1][:160] if note.strip() else "installed but not found on PATH"
+        last = f"{kind} failed: {tail}"
+    return False, last
+
+
+def maybe_install(missing, args):
+    """Offer to install missing tools. Returns the list still missing afterwards."""
+    if not missing or args.no_install:
+        return missing
+    print("\nMissing tools and how they would be installed on this host:")
+    for m in missing:
+        kind, cmd = describe_install(m)
+        print(f"  {m:<13} {('[' + kind + '] ' + cmd) if kind else cmd}")
+    if not args.install_missing:
+        if not sys.stdin.isatty():
+            print("Not interactive: add --install-missing to install them automatically.")
+            return missing
+        try:
+            ans = input("Install the missing tools now? [y/N] ").strip().lower()
+        except EOFError:
+            ans = ""
+        if ans not in ("y", "yes"):
+            return missing
+    for m in missing:
+        print(f"[install] {m} ...", flush=True)
+        ok, note = install_tool(m)
+        print(f"[install] {m}: {'OK' if ok else 'FAILED'} - {note}", flush=True)
+    _, still = check_tools(set(missing), verbose=False)       # re-check + point commands at new paths
+    return still
+
+
 def write_lines(path, lines):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     vals = sorted(set(x.strip() for x in lines if x.strip()))
@@ -148,11 +362,14 @@ def write_lines(path, lines):
     return vals
 
 
-def recon(args, target, out, selected, baseurl, parsed, wordlist):
+def recon(args, target, out, selected, baseurl, parsed, wordlist, missing=()):
     """All of WebRecon v2's recon stages."""
     stamp = datetime.datetime.now().astimezone().isoformat()
     manifest = {"target": target, "base_url": baseurl, "started": stamp, "selected_modules": sorted(selected),
                 "authorized_active_confirmation": bool(args.confirm_active), "results": {}}
+    if not args.skip_missing:
+        for m in missing:
+            manifest["results"][m] = {"returncode": 127, "file": "", "message": "not installed on this host"}
     subfile, urlsfile = str(out / "subdomains.txt"), str(out / "live_urls.txt")
     historic, hostfile = str(out / "historical_urls.txt"), str(out / "hosts.txt")
 
@@ -821,7 +1038,10 @@ def main():
     ap.add_argument("--timeout", type=int, default=900, help="Per-command timeout seconds")
     ap.add_argument("--confirm-active", action="store_true", help="Confirm authorization for active checks")
     ap.add_argument("--http-url", help="Explicit base URL (default https://root-domain)")
-    ap.add_argument("--skip-missing", action="store_true", help="Skip unavailable tools rather than report")
+    ap.add_argument("--skip-missing", action="store_true", help="Omit missing tools from the report instead of listing them as not installed")
+    ap.add_argument("--check-tools", action="store_true", help="Check which tools are installed on this host and exit")
+    ap.add_argument("--install-missing", action="store_true", help="Install missing tools without asking (apt/go/pip/cargo/git)")
+    ap.add_argument("--no-install", action="store_true", help="Never offer to install missing tools")
     ap.add_argument("--list-tools", action="store_true", help="List supported tool names and exit")
     ap.add_argument("--validate-only", action="store_true", help="Skip recon; validate an existing output dir")
     ap.add_argument("--no-validate", action="store_true", help="Run recon only, skip the validation engine")
@@ -835,6 +1055,11 @@ def main():
 
     if args.list_tools:
         print("\n".join(sorted(TOOLS))); return
+    augment_path()
+    if args.check_tools:
+        _, miss = check_tools(set(TOOLS))
+        miss = maybe_install(miss, args)
+        sys.exit(1 if miss else 0)
     if not args.target:
         ap.error("target is required")
     DELAY = max(0.0, args.delay)
@@ -875,8 +1100,15 @@ def main():
                 if m in selected:
                     selected.remove(m)
                     print(f"[skip] {m}: provide --wordlist with an existing file")
+        _, missing = check_tools(selected)          # preflight: which tools are installed on this host?
+        missing = maybe_install(missing, args)      # offer to install the ones that are not
+        if missing:
+            print(f"Skipping tools that are still not installed: {', '.join(sorted(missing))}")
+        selected -= set(missing)
+        if not selected:
+            print("ERROR: none of the selected tools are installed on this host.", file=sys.stderr); sys.exit(2)
         PROG = Progress(len(selected) + (3 if will_validate else 0) + 1)
-        recon(args, target, out, selected, baseurl, parsed, wordlist)
+        recon(args, target, out, selected, baseurl, parsed, wordlist, missing)
     else:
         PROG = Progress(4)
 
