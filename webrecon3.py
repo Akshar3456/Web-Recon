@@ -3,12 +3,12 @@
 WebRecon v3 - single-file recon orchestrator + finding validation engine.
 
 Includes everything from WebRecon v2 (all tool wrappers, passive/active modes,
-scope filtering, per-module output, summary.json, REPORT.md) plus:
+scope filtering, module status) plus:
   * SecretFinder wrapper (JS secret-pattern discovery)
   * a validation engine that normalizes/dedupes findings, re-checks them with
     non-destructive requests, and classifies each as
         confirmed | needs_review | rejected
-  * findings.json, FINDINGS.md and findings.html reports
+  * ONE consolidated report file (md/html/json); per-tool files are deleted unless --keep-raw
 
 Use only against systems you own or are explicitly authorized to test.
 Validation is non-destructive: no exploitation, no data extraction.
@@ -263,16 +263,6 @@ def recon(args, target, out, selected, baseurl, parsed, wordlist):
     manifest["finished"] = datetime.datetime.now().astimezone().isoformat()
     manifest["counts"] = {"subdomains": len(subs), "live_urls": len(live_urls), "historical_urls": len(hist)}
     (out / "summary.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    rep = ["# WebRecon v3 Recon Report", "", f"- Target: `{target}`", f"- Base URL: `{baseurl}`",
-           f"- Started: {manifest['started']}", f"- Finished: {manifest['finished']}",
-           f"- Subdomains: {len(subs)}", f"- Live URLs: {len(live_urls)}", f"- Historical URLs: {len(hist)}", "",
-           "## Discovered assets", "### Subdomains", ""]
-    rep += [f"- `{x}`" for x in subs] + ["", "### Live URLs", ""] + [f"- {x}" for x in live_urls]
-    rep += ["", "### Historical URLs", ""] + [f"- {x}" for x in hist] + ["", "## Module status", ""]
-    rep += [f"- **{m}** - `{v.get('returncode', '?')}` - `{v.get('file', '')}`" for m, v in sorted(manifest["results"].items())]
-    rep += ["", "## Notes", "- Raw tool outputs are merged; see FINDINGS.md for validated results.",
-            "- Active checks should only be run within written authorization and agreed scope."]
-    (out / "REPORT.md").write_text("\n".join(rep), encoding="utf-8")
     return manifest
 
 
@@ -621,40 +611,144 @@ def parse_ports(out, target, store):
 
 # ------------------------------------------------------------------ reports
 REM_DEFAULT = "See vendor/tool guidance for this finding."
+RAW_SKIP = {"subdomains.txt", "hosts.txt", "live_urls.txt", "historical_urls.txt", "summary.json"}
+HIST_CAP = 500
 
 
-def write_reports(out, target, findings, meta):
-    (out / "findings.json").write_text(json.dumps({"meta": meta, "findings": [asdict(f) for f in findings]}, indent=2))
-    groups = {s: [f for f in findings if f.status == s] for s in ("confirmed", "needs_review", "rejected")}
-    md = [f"# WebRecon v3 Findings - {target}", "",
-          f"Generated: {meta['generated']}  ",
-          f"Confirmed: {len(groups['confirmed'])} | Needs review: {len(groups['needs_review'])} | "
-          f"Rejected: {len(groups['rejected'])}", ""]
-    h = ["<!doctype html><meta charset=utf-8><title>WebRecon v3 findings</title>"
-         "<style>body{font:15px system-ui;max-width:960px;margin:2rem auto;padding:0 1rem}"
-         ".f{border:1px solid #8884;border-radius:8px;padding:.7rem 1rem;margin:.6rem 0}"
-         ".s{font-weight:600;text-transform:uppercase;font-size:.75rem}pre{white-space:pre-wrap}</style>"
-         f"<h1>WebRecon v3 Findings - {html.escape(target)}</h1>"
-         f"<p>Confirmed {len(groups['confirmed'])} / Needs review {len(groups['needs_review'])} / "
-         f"Rejected {len(groups['rejected'])}</p>"]
-    titles = {"confirmed": "Confirmed", "needs_review": "Needs manual review",
-              "rejected": "Rejected / likely false positives"}
-    for s, items in groups.items():
-        md += [f"## {titles[s]} ({len(items)})", ""]
-        h.append(f"<h2>{titles[s]} ({len(items)})</h2>")
-        for f in items:
-            md += [f"### {f.title}", f"- **Target:** {f.url}", f"- **Parameter/endpoint:** {f.param or '-'}",
-                   f"- **Severity:** {f.severity}", f"- **Confidence:** {f.confidence}",
-                   f"- **Validation status:** {f.status}", f"- **Detected by:** {', '.join(f.tools)}",
-                   f"- **Evidence:** {f.evidence}", f"- **False-positive notes:** {f.fp_notes or '-'}",
-                   f"- **Remediation:** {f.remediation or REM_DEFAULT}", ""]
-            h.append(f"<div class=f><div class=s>{f.severity} &middot; {f.confidence} confidence &middot; {f.status}</div>"
-                     f"<b>{html.escape(f.title)}</b><br>{html.escape(f.url)}"
-                     f"{' (param: ' + html.escape(f.param) + ')' if f.param else ''}"
-                     f"<pre>Evidence: {html.escape(f.evidence)}\nFP notes: {html.escape(f.fp_notes or '-')}\n"
-                     f"Remediation: {html.escape(f.remediation or REM_DEFAULT)}\nTools: {html.escape(', '.join(f.tools))}</pre></div>")
-    (out / "FINDINGS.md").write_text("\n".join(md), encoding="utf-8")
-    (out / "findings.html").write_text("\n".join(h), encoding="utf-8")
+def collect(work, raw_lines):
+    assets = {"subdomains": read_lines(work / "subdomains.txt"),
+              "live_urls": read_lines(work / "live_urls.txt"),
+              "historical": read_lines(work / "historical_urls.txt")}
+    try:
+        manifest = json.loads((work / "summary.json").read_text())
+    except Exception:
+        manifest = {}
+    raw = {}
+    for f in sorted(work.iterdir()):
+        if not f.is_file() or f.name in RAW_SKIP or f.suffix not in (".txt", ".json"):
+            continue
+        if f.stem == "secretfinder":
+            raw["secretfinder"] = "(omitted: raw output may contain secrets; see redacted findings)"
+            continue
+        if raw_lines <= 0:
+            continue
+        lines = [l for l in ANSI.sub("", f.read_text(errors="replace")).splitlines() if l.strip()]
+        if not lines:
+            continue
+        txt = "\n".join(lines[:raw_lines])
+        if len(lines) > raw_lines:
+            txt += f"\n... [{len(lines) - raw_lines} more lines truncated; use --raw-lines to change]"
+        raw[f.stem] = (raw[f.stem] + "\n\n" if f.stem in raw else "") + txt
+    return assets, manifest, raw
+
+
+def _groups(findings):
+    return {s: [f for f in findings if f.status == s] for s in ("confirmed", "needs_review", "rejected")}
+
+
+def render_md(target, meta, findings, assets, manifest, raw, validated):
+    g = _groups(findings)
+    sev = {k: sum(f.severity == k for f in g["confirmed"]) for k in SEV_ORDER}
+    md = [f"# WebRecon v3 Report - {target}", "", f"Generated: {meta['generated']}  ",
+          f"Subdomains: {len(assets['subdomains'])} | Live URLs: {len(assets['live_urls'])} | "
+          f"Historical URLs: {len(assets['historical'])}", ""]
+    md += ["## Summary", ""]
+    if validated:
+        md += [f"- Confirmed: **{len(g['confirmed'])}** (" + ", ".join(f"{k} {v}" for k, v in sev.items() if v) + ")" if g["confirmed"]
+               else "- Confirmed: **0**",
+               f"- Needs manual review: **{len(g['needs_review'])}**",
+               f"- Rejected / likely false positives: **{len(g['rejected'])}**"]
+    else:
+        md += ["- Validation was not run (passive-only, --no-validate or no --confirm-active)."]
+    md.append("")
+    if validated:
+        titles = {"confirmed": "Confirmed findings", "needs_review": "Needs manual review"}
+        for st in ("confirmed", "needs_review"):
+            md += [f"## {titles[st]} ({len(g[st])})", ""]
+            for f in g[st]:
+                md += [f"### [{f.severity.upper()}] {f.title}", f"- **Target:** {f.url}",
+                       f"- **Parameter/endpoint:** {f.param or '-'}", f"- **Confidence:** {f.confidence}",
+                       f"- **Validation status:** {f.status}", f"- **Detected by:** {', '.join(f.tools)}",
+                       f"- **Evidence:** {f.evidence}", f"- **False-positive notes:** {f.fp_notes or '-'}",
+                       f"- **Remediation:** {f.remediation or REM_DEFAULT}", ""]
+        md += [f"## Rejected / likely false positives ({len(g['rejected'])})", ""]
+        md += [f"- {f.title} - {f.url} - {f.fp_notes or f.evidence}" for f in g["rejected"]] + [""]
+    md += ["## Assets", "", "### Subdomains", ""] + [f"- `{x}`" for x in assets["subdomains"]]
+    md += ["", "### Live URLs", ""] + [f"- {x}" for x in assets["live_urls"]]
+    h = assets["historical"]
+    md += ["", f"### Historical URLs ({len(h)})", ""] + [f"- {x}" for x in h[:HIST_CAP]]
+    if len(h) > HIST_CAP:
+        md.append(f"- ... {len(h) - HIST_CAP} more omitted to keep the report small")
+    md += ["", "## Module status", "", "| Module | Return code | Note |", "|---|---|---|"]
+    for m, v in sorted(manifest.get("results", {}).items()):
+        rc = v.get("returncode", "?")
+        note = {127: "not installed", 124: "timed out", 0: "ok"}.get(rc, "see output")
+        md.append(f"| {m} | {rc} | {note} |")
+    if raw:
+        md += ["", "## Raw tool output (truncated)", ""]
+        for m, t in raw.items():
+            md += [f"<details><summary>{m}</summary>", "", "````", t.replace("````", "` ` ` `"), "````", "", "</details>", ""]
+    md += ["", "## Notes", "- Findings come from tool output plus independent non-destructive checks.",
+           "- Only test assets within written authorization and agreed scope."]
+    return "\n".join(md)
+
+
+def render_html(target, meta, findings, assets, manifest, raw, validated):
+    e = html.escape
+    g = _groups(findings)
+    h = ["<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+         f"<title>WebRecon v3 - {e(target)}</title><style>:root{{color-scheme:light dark}}"
+         "body{font:15px system-ui;max-width:980px;margin:2rem auto;padding:0 1rem}"
+         ".f{border:1px solid #8886;border-radius:8px;padding:.6rem 1rem;margin:.6rem 0}"
+         ".s{font-weight:700;text-transform:uppercase;font-size:.72rem}pre{white-space:pre-wrap;overflow-x:auto}"
+         "table{border-collapse:collapse}td,th{border:1px solid #8886;padding:.2rem .6rem}"
+         f"</style><h1>WebRecon v3 Report - {e(target)}</h1><p>Generated {e(meta['generated'])}<br>"
+         f"Subdomains {len(assets['subdomains'])} / Live URLs {len(assets['live_urls'])} / "
+         f"Historical URLs {len(assets['historical'])}</p>"]
+    if validated:
+        h.append(f"<h2>Summary</h2><p>Confirmed <b>{len(g['confirmed'])}</b> / Needs review "
+                 f"<b>{len(g['needs_review'])}</b> / Rejected <b>{len(g['rejected'])}</b></p>")
+        for st, title in (("confirmed", "Confirmed findings"), ("needs_review", "Needs manual review"),
+                          ("rejected", "Rejected / likely false positives")):
+            h.append(f"<h2>{title} ({len(g[st])})</h2>")
+            for f in g[st]:
+                h.append(f"<div class=f><div class=s>{e(f.severity)} &middot; {e(f.confidence)} confidence</div>"
+                         f"<b>{e(f.title)}</b><br>{e(f.url)}{' (param: ' + e(f.param) + ')' if f.param else ''}"
+                         f"<pre>Evidence: {e(f.evidence)}\nFalse-positive notes: {e(f.fp_notes or '-')}\n"
+                         f"Remediation: {e(f.remediation or REM_DEFAULT)}\nDetected by: {e(', '.join(f.tools))}</pre></div>")
+    else:
+        h.append("<h2>Summary</h2><p>Validation was not run.</p>")
+    hist = assets["historical"]
+    h.append("<h2>Assets</h2>")
+    for title, items, cap in (("Subdomains", assets["subdomains"], None), ("Live URLs", assets["live_urls"], None),
+                              ("Historical URLs", hist, HIST_CAP)):
+        shown = items[:cap] if cap else items
+        extra = f"\n... {len(items) - cap} more omitted" if cap and len(items) > cap else ""
+        h.append(f"<details><summary>{title} ({len(items)})</summary><pre>{e(chr(10).join(shown))}{e(extra)}</pre></details>")
+    h.append("<h2>Module status</h2><table><tr><th>Module<th>Return code")
+    for m, v in sorted(manifest.get("results", {}).items()):
+        h.append(f"<tr><td>{e(m)}<td>{e(str(v.get('returncode', '?')))}")
+    h.append("</table>")
+    if raw:
+        h.append("<h2>Raw tool output (truncated)</h2>")
+        h += [f"<details><summary>{e(m)}</summary><pre>{e(t)}</pre></details>" for m, t in raw.items()]
+    return "\n".join(h)
+
+
+def build_report(final, work, target, findings, validated, fmt, raw_lines):
+    assets, manifest, raw = collect(work, raw_lines)
+    meta = {"target": target, "generated": datetime.datetime.now().astimezone().isoformat()}
+    if fmt == "json":
+        body = json.dumps({"meta": meta, "validated": validated, "assets": assets,
+                           "modules": manifest.get("results", {}),
+                           "findings": [asdict(f) for f in findings], "raw_output": raw}, indent=2)
+    elif fmt == "html":
+        body = render_html(target, meta, findings, assets, manifest, raw, validated)
+    else:
+        body = render_md(target, meta, findings, assets, manifest, raw, validated)
+    path = final / f"{target}-report.{fmt}"
+    path.write_text(body, encoding="utf-8")
+    return path
 
 
 # --------------------------------------------------------------------- main
@@ -733,6 +827,9 @@ def main():
     ap.add_argument("--no-validate", action="store_true", help="Run recon only, skip the validation engine")
     ap.add_argument("--delay", type=float, default=0.2, help="Seconds between validation requests")
     ap.add_argument("--workers", type=int, default=4, help="Validation worker threads")
+    ap.add_argument("--format", choices=["md", "html", "json"], default="md", help="Single report file format (default md)")
+    ap.add_argument("--raw-lines", type=int, default=100, help="Max raw output lines kept per tool in the report (0 = none)")
+    ap.add_argument("--keep-raw", action="store_true", help="Also keep per-tool output files in <output>/raw")
     ap.add_argument("--max-reflect", type=int, default=30, help="Max parameterised URLs for reflection checks")
     args = ap.parse_args()
 
@@ -746,8 +843,15 @@ def main():
         target = clean_domain(args.target)
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr); sys.exit(2)
-    out = Path(args.output).resolve()
-    out.mkdir(parents=True, exist_ok=True)
+    final = Path(args.output).resolve()
+    final.mkdir(parents=True, exist_ok=True)
+    raw_dir = final / "raw"
+    if args.validate_only:
+        out = raw_dir if raw_dir.is_dir() else final      # needs per-tool files from an earlier --keep-raw run
+    else:
+        out = raw_dir
+        out.mkdir(parents=True, exist_ok=True)
+    will_validate = not (args.passive_only or args.no_validate) and args.confirm_active
 
     if not args.validate_only:
         baseurl = args.http_url or "https://" + target
@@ -771,28 +875,37 @@ def main():
                 if m in selected:
                     selected.remove(m)
                     print(f"[skip] {m}: provide --wordlist with an existing file")
-        will_validate = not (args.passive_only or args.no_validate) and args.confirm_active
-        PROG = Progress(len(selected) + (4 if will_validate else 0))
+        PROG = Progress(len(selected) + (3 if will_validate else 0) + 1)
         recon(args, target, out, selected, baseurl, parsed, wordlist)
-        PROG.log(f"Recon done. Report: {out / 'REPORT.md'}")
     else:
         PROG = Progress(4)
 
-    if args.passive_only or args.no_validate:
-        PROG.finish(); print("Validation skipped."); return
-    if not args.confirm_active:
+    findings = []
+    if will_validate:
+        findings, _ = validate(out, target, args.rate, max(1, args.workers), args.max_reflect)
+    elif args.validate_only:
         PROG.finish()
-        print("Validation sends requests to the target. Re-run with --confirm-active only if authorized.", file=sys.stderr)
-        sys.exit(2)
-    findings, bases = validate(out, target, args.rate, max(1, args.workers), args.max_reflect)
-    PROG.begin("writing reports")
-    meta = {"target": target, "generated": datetime.datetime.now().astimezone().isoformat(), "origins": bases}
-    write_reports(out, target, findings, meta)
-    PROG.end("writing reports")
+        print("Validation requires --confirm-active.", file=sys.stderr); sys.exit(2)
+
+    PROG.begin("building report")
+    report = build_report(final, out, target, findings, will_validate, args.format, args.raw_lines)
+    shots = out / "eyewitness"
+    if shots.is_dir() and any(shots.iterdir()):               # keep screenshots; they cannot live inside a text report
+        dest = final / "eyewitness-screenshots"
+        shutil.rmtree(dest, ignore_errors=True)
+        shutil.move(str(shots), str(dest))
+    if out != final and not args.keep_raw:
+        shutil.rmtree(out, ignore_errors=True)
+    PROG.end("building report")
     PROG.finish()
-    c = lambda st: sum(f.status == st for f in findings)
-    print(f"\nValidation done. confirmed={c('confirmed')} needs_review={c('needs_review')} rejected={c('rejected')}")
-    print(f"Reports: {out / 'FINDINGS.md'}, {out / 'findings.html'}, {out / 'findings.json'}")
+    if will_validate:
+        c = lambda st: sum(f.status == st for f in findings)
+        print(f"Validation: confirmed={c('confirmed')} needs_review={c('needs_review')} rejected={c('rejected')}")
+    else:
+        print("Validation skipped.")
+    print(f"Report: {report}")
+    if args.keep_raw:
+        print(f"Per-tool files kept in: {raw_dir}")
 
 
 if __name__ == "__main__":
