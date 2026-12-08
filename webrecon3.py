@@ -15,7 +15,7 @@ Validation is non-destructive: no exploitation, no data extraction.
 SQLi/SSRF/auth testing is deliberately not automated.
 """
 import argparse, concurrent.futures as cf, datetime, html, json, os, re, secrets, shutil, ssl
-import subprocess, sys, time, urllib.error, urllib.request
+import subprocess, sys, threading, time, urllib.error, urllib.request
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from urllib.parse import urlparse, urlsplit, urlunsplit, parse_qsl, urlencode
@@ -27,6 +27,55 @@ CTX = ssl.create_default_context()
 CTX.check_hostname = False          # we are inspecting responses, not trusting them
 CTX.verify_mode = ssl.CERT_NONE
 DELAY = 0.2
+
+
+# ------------------------------------------------------------------ progress
+class Progress:
+    """Thread-safe progress bar. Redraws in place on a terminal; prints one line per step otherwise."""
+    def __init__(self, total):
+        self.total, self.done, self.active = max(1, total), 0, []
+        self.lock, self.t0 = threading.Lock(), time.time()
+        self.tty = sys.stdout.isatty()
+
+    def _line(self):
+        pct = min(1.0, self.done / self.total)
+        w = 28
+        bar = "#" * int(w * pct) + "-" * (w - int(w * pct))
+        el = int(time.time() - self.t0)
+        act = ",".join(self.active[:3]) + ("..." if len(self.active) > 3 else "")
+        cols = shutil.get_terminal_size((100, 20)).columns
+        return f"[{bar}] {pct * 100:3.0f}% ({self.done}/{self.total}) {el // 60:02d}:{el % 60:02d} {act}"[:cols - 1]
+
+    def _draw(self):
+        if self.tty:
+            sys.stdout.write("\r\033[K" + self._line()); sys.stdout.flush()
+
+    def log(self, msg):
+        with self.lock:
+            if self.tty: sys.stdout.write("\r\033[K")
+            print(msg); self._draw()
+
+    def begin(self, name):
+        with self.lock:
+            self.active.append(name)
+            if not self.tty: print(f"[run] {name}")
+            self._draw()
+
+    def end(self, name):
+        with self.lock:
+            if name in self.active: self.active.remove(name)
+            self.done += 1
+            if not self.tty: print(f"[{min(100, self.done * 100 // self.total):3d}%] ({self.done}/{self.total}) {name} done")
+            self._draw()
+
+    def finish(self):
+        with self.lock:
+            self.done, self.active = self.total, []
+            if self.tty:
+                sys.stdout.write("\r\033[K" + self._line() + "\n"); sys.stdout.flush()
+
+
+PROG = Progress(1)
 
 
 # ================================================================ v2 core
@@ -119,12 +168,13 @@ def recon(args, target, out, selected, baseurl, parsed, wordlist):
                 "input": input_file or subfile, "wordlist": wordlist or "",
                 "output": str(out / f"{module}.txt"), "output_dir": str(out / module)}
         outfile = out / f"{module}.txt"
-        print(f"[run] {module}")
+        PROG.begin(module)
         res = run_cmd(build(module, repl), outfile=str(outfile), timeout=args.timeout)
         manifest["results"][module] = {"returncode": res["returncode"], "file": str(outfile.relative_to(out)),
                                        "message": res["output"][:500] if res["returncode"] in (127, 124) else ""}
         if res["returncode"] == 127 and args.skip_missing:
             outfile.unlink(missing_ok=True)
+        PROG.end(module)
         return module, res
 
     discovery = [m for m in ("subfinder", "amass", "assetfinder", "findomain", "gau", "waybackurls") if m in selected]
@@ -174,14 +224,15 @@ def recon(args, target, out, selected, baseurl, parsed, wordlist):
         if module in inputs:
             return task(module, inputs[module])
         if module == "hakrawler":      # hakrawler reads URLs from stdin
-            print(f"[run] {module}")
+            PROG.begin(module)
             r = run_cmd(TOOLS[module], timeout=args.timeout, stdin="\n".join(live_urls) + "\n")
             (out / f"{module}.txt").write_text(r["output"], encoding="utf-8", errors="replace")
             manifest["results"][module] = {"returncode": r["returncode"], "file": f"{module}.txt",
                                            "message": r["output"][:500] if r["returncode"] in (127, 124) else ""}
+            PROG.end(module)
             return module, r
         if module in PER_URL:
-            print(f"[run] {module} (x{len(live_urls)} urls)")
+            PROG.begin(module)
             merged, rcs = [], []
             for u in live_urls:
                 repl = {"target": target, "target_url": u, "target_host": urlparse(u).hostname or target,
@@ -198,6 +249,7 @@ def recon(args, target, out, selected, baseurl, parsed, wordlist):
                                            "file": str(f.relative_to(out))}
             if 127 in rcs and args.skip_missing:
                 f.unlink(missing_ok=True)
+            PROG.end(module)
             return module, {}
         return task(module, urlsfile)
 
@@ -206,7 +258,7 @@ def recon(args, target, out, selected, baseurl, parsed, wordlist):
             try:
                 f.result()
             except Exception as e:
-                print(f"[error] {e}")
+                PROG.log(f"[error] {e}")
 
     manifest["finished"] = datetime.datetime.now().astimezone().isoformat()
     manifest["counts"] = {"subdomains": len(subs), "live_urls": len(live_urls), "historical_urls": len(hist)}
@@ -610,7 +662,7 @@ def validate(out, target, rate, workers, max_reflect):
     store = Store()
     live = [u for u in read_lines(out / "live_urls.txt") if in_scope(urlparse(u).hostname, target)]
     bases = sorted({origin(u) for u in live}) or ["https://" + target]
-    print(f"[validate] {len(bases)} origin(s)")
+    PROG.log(f"[validate] {len(bases)} origin(s)")
 
     # directories discovered by content-discovery tools (best effort)
     disc = {}
@@ -624,8 +676,10 @@ def validate(out, target, rate, workers, max_reflect):
         check_headers(b, store); check_cors(b, store); check_sensitive(b, store)
         check_dirlist(b, store, disc.get(b, [])[:15])
 
+    PROG.begin("origin checks")
     with cf.ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(per_base, bases))
+    PROG.end("origin checks")
 
     # candidate URLs with parameters for reflection checks
     cands = []
@@ -643,9 +697,12 @@ def validate(out, target, rate, workers, max_reflect):
         key = (p.netloc, p.path, tuple(sorted(k for k, _ in parse_qsl(p.query))))
         if key not in shapes:
             shapes.add(key); picked.append(u)
+    PROG.begin("reflection checks")
     with cf.ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(lambda u: check_reflection(u, store), picked[:max_reflect]))
+    PROG.end("reflection checks")
 
+    PROG.begin("tool-output validation")
     parse_nuclei(out, target, store, rate)
     parse_nikto(out, bases[0], store)
     parse_tls(out, bases[0], store)
@@ -653,11 +710,12 @@ def validate(out, target, rate, workers, max_reflect):
     parse_wafw00f(out, bases[0], store)
     parse_secretfinder(out, bases[0], store)
     parse_ports(out, target, store)
+    PROG.end("tool-output validation")
     return store.all(), bases
 
 
 def main():
-    global DELAY
+    global DELAY, PROG
     ap = argparse.ArgumentParser(description="WebRecon v3: modular authorized web recon + finding validation")
     ap.add_argument("target", nargs="?", help="Root domain, e.g. example.com")
     ap.add_argument("-o", "--output", default="webrecon-output", help="Output directory")
@@ -713,17 +771,25 @@ def main():
                 if m in selected:
                     selected.remove(m)
                     print(f"[skip] {m}: provide --wordlist with an existing file")
+        will_validate = not (args.passive_only or args.no_validate) and args.confirm_active
+        PROG = Progress(len(selected) + (4 if will_validate else 0))
         recon(args, target, out, selected, baseurl, parsed, wordlist)
-        print(f"\nRecon done. Report: {out / 'REPORT.md'}")
+        PROG.log(f"Recon done. Report: {out / 'REPORT.md'}")
+    else:
+        PROG = Progress(4)
 
     if args.passive_only or args.no_validate:
-        print("Validation skipped."); return
+        PROG.finish(); print("Validation skipped."); return
     if not args.confirm_active:
+        PROG.finish()
         print("Validation sends requests to the target. Re-run with --confirm-active only if authorized.", file=sys.stderr)
         sys.exit(2)
     findings, bases = validate(out, target, args.rate, max(1, args.workers), args.max_reflect)
+    PROG.begin("writing reports")
     meta = {"target": target, "generated": datetime.datetime.now().astimezone().isoformat(), "origins": bases}
     write_reports(out, target, findings, meta)
+    PROG.end("writing reports")
+    PROG.finish()
     c = lambda st: sum(f.status == st for f in findings)
     print(f"\nValidation done. confirmed={c('confirmed')} needs_review={c('needs_review')} rejected={c('rejected')}")
     print(f"Reports: {out / 'FINDINGS.md'}, {out / 'findings.html'}, {out / 'findings.json'}")
